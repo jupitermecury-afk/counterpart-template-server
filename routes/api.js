@@ -15,6 +15,9 @@ const REVIEW_TABLES = { threads: 'threads', held: 'held_items', verification: 'v
 const ACTION_TABLES = { actions: 'actions', artifacts: 'artifacts', threads: 'threads' };
 const DECISION_TABLES = { decisions: 'decisions', threads: 'threads' };
 const { streamCounterpartReply } = require('../lib/claude');
+const { turnSettings } = require('../lib/voice');
+const { MESSAGE_BODY_LIMIT } = require('../lib/limits');
+const PHONE_MAPS_NOTE = '\n\nIf the person will need to go to a particular place, you may include one link to it in the form https://www.google.com/maps/search/?api=1&query=NAME+AND+TOWN (the phone opens it in Maps). Use only a place name you were given or have confirmed; never invent an address.';
 const { sendRealEmail, isMailerConfigured } = require('../lib/mailer');
 
 const router = express.Router();
@@ -461,11 +464,11 @@ async function maybeCompact(threadId, allTurns, existingSummary, coveredThroughI
 }
 
 // ── The live conversation (SSE) ──────────────────────────────────────────────
-router.post('/threads/:id/messages', asyncRoute(async (req, res) => {
+router.post('/threads/:id/messages', express.json({ limit: MESSAGE_BODY_LIMIT }), asyncRoute(async (req, res) => {
   const threadId = +req.params.id;
   if (!(await assertOwnedThread(threadId, req.accessKeyId))) return res.status(404).json({ error: 'not found' });
 
-  const { text, attachments, attachment_label } = req.body || {};
+  const { text, attachments, attachment_label, depth, lang } = req.body || {};
   if (!text && !(attachments && attachments.length)) {
     return res.status(400).json({ error: 'empty message' });
   }
@@ -506,6 +509,11 @@ router.post('/threads/:id/messages', asyncRoute(async (req, res) => {
       if (a.type === 'image') {
         return { type: 'image', source: { type: 'base64', media_type: a.media_type, data: a.data_base64 } };
       }
+      // The model takes PDFs as base64, but plain text (and CSV) only as text.
+      if (String(a.media_type).startsWith('text/')) {
+        const data = Buffer.from(a.data_base64, 'base64').toString('utf8');
+        return { type: 'document', source: { type: 'text', media_type: 'text/plain', data } };
+      }
       return { type: 'document', source: { type: 'base64', media_type: a.media_type, data: a.data_base64 } };
     });
     if (text) blocks.push({ type: 'text', text });
@@ -526,10 +534,16 @@ router.post('/threads/:id/messages', asyncRoute(async (req, res) => {
   const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
 
   try {
+    // The phone's voice mode sends depth "spoken": a short reply meant to be read aloud, on the
+    // cheaper voice model. Anything else is a typed turn, exactly as before.
+    const spoken = depth === 'spoken' ? turnSettings('spoken', { model: MODEL, depthTokens: {}, lang }) : null;
+    const model = spoken ? spoken.model : MODEL;
+    if (!spoken) extraSystemContext += PHONE_MAPS_NOTE;
     const { fullText, toolCalls, usage } = await streamCounterpartReply({
-      model: MODEL,
+      model,
+      maxTokens: spoken ? spoken.maxTokens : undefined,
       messages,
-      extraSystemContext,
+      extraSystemContext: extraSystemContext + (spoken ? spoken.context : ''),
       onText: (delta) => send({ type: 'text', delta }),
       onTool: (call) => send({ type: 'tool', name: call.name, input: call.input }),
     });
@@ -538,7 +552,7 @@ router.post('/threads/:id/messages', asyncRoute(async (req, res) => {
       `INSERT INTO turns (thread_id, role, content) VALUES ($1, 'counterpart', $2)`,
       [threadId, fullText]
     );
-    await recordUsage(pool, req.accessKeyId, { mode: 'typed', model: MODEL, usage });
+    await recordUsage(pool, req.accessKeyId, { mode: spoken ? 'spoken' : 'typed', model, usage });
 
     const proposedDecisions = [];
     for (const call of toolCalls) {

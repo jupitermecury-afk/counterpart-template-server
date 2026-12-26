@@ -6,6 +6,7 @@ const { migrate } = require('./db');
 const { startPresenceNudges } = require('./lib/pushNudge');
 const apiRouter = require('./routes/api');
 const webapiRouter = require('./routes/webapi');
+const { MESSAGE_PATH } = require('./lib/limits');
 
 const app = express();
 
@@ -24,7 +25,10 @@ const allowedOrigins = (process.env.ALLOWED_ORIGIN || '')
   .filter(Boolean);
 
 app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : {}));
-app.use(express.json());
+// Ordinary requests stay small. A message can carry a photo or a PDF, so the two message routes
+// read their own, larger body (MESSAGE_BODY_LIMIT in lib/limits.js) after the key has been checked.
+const smallJson = express.json();
+app.use((req, res, next) => (MESSAGE_PATH.test(req.path) ? next() : smallJson(req, res, next)));
 
 // ── RESPONSE HARDENING ───────────────────────────────────────────────────────
 // No framework fingerprint, no MIME sniffing (matters for the downloadable files), no
@@ -194,6 +198,9 @@ Use this information naturally in your response. Do not announce that you search
 app.use((err, req, res, next) => {
   console.error('[error]', err);
   if (res.headersSent) return next(err);
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: { message: 'That file is too large to send. Try a smaller one or fewer pages.' } });
+  }
   res.status(500).json({ error: { message: err.message || 'internal error' } });
 });
 

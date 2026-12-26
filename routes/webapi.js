@@ -16,6 +16,7 @@ const { logDecision, decisionsContext, updateDecision, dismissProposal } = requi
 const { recordAction, recordClientAction, listActions, actionsContext } = require('../lib/actions');
 const { runReview, resolveStatusForCounterpart, REVIEW_MODEL } = require('../lib/review');
 const { turnSettings } = require('../lib/voice');
+const { MESSAGE_BODY_LIMIT } = require('../lib/limits');
 const { recordUsage, checkDailyCap, usageSummary } = require('../lib/usage');
 const REVIEW_TABLES = { threads: 'web_threads', held: 'web_held_items', verification: 'web_verification_items', decisions: 'web_decisions', actions: 'web_actions', turns: 'web_turns', reviews: 'web_reviews' };
 const ACTION_TABLES = { actions: 'web_actions', artifacts: 'web_artifacts', threads: 'web_threads' };
@@ -392,7 +393,7 @@ router.delete('/threads/:id', asyncRoute(async (req, res) => {
 }));
 
 // ── The live conversation (SSE) ──────────────────────────────────────────────
-router.post('/threads/:id/messages', asyncRoute(async (req, res) => {
+router.post('/threads/:id/messages', express.json({ limit: MESSAGE_BODY_LIMIT }), asyncRoute(async (req, res) => {
   const threadId = +req.params.id;
   if (!(await assertOwnedThread(threadId, req.accessKeyId))) return res.status(404).json({ error: 'not found' });
 
